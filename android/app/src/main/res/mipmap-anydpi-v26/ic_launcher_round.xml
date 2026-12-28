@@ -1,4 +1,1 @@
-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
-    <background android:drawable="@color/aether_night"/>
-    <foreground android:drawable="@drawable/ic_aether_foreground"/>
-</adaptive-icon>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android"><background android:drawable="@color/aether_night"/><foreground android:drawable="@drawable/aether_exact_foreground"/></adaptive-icon>
