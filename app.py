@@ -54,6 +54,7 @@ class Investigation(db.Model):
     author = db.relationship("User", backref="investigations")
     observations = db.relationship("Observation", backref="investigation", cascade="all, delete-orphan")
     evidence_items = db.relationship("Evidence", backref="investigation", cascade="all, delete-orphan")
+    comments = db.relationship("Comment", backref="investigation", cascade="all, delete-orphan")
 
 class Observation(db.Model):
     id = db.Column(db.Integer, primary_key=True)
