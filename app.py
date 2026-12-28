@@ -1,0 +1,459 @@
+import os
+from datetime import datetime, timezone
+from functools import wraps
+from urllib.parse import urlparse
+
+from flask import Flask, request, redirect, url_for, flash, render_template_string, abort, jsonify
+from flask_sqlalchemy import SQLAlchemy
+from flask_login import LoginManager, UserMixin, login_user, logout_user, login_required, current_user
+from flask_wtf.csrf import CSRFProtect
+from werkzeug.security import generate_password_hash, check_password_hash
+
+db = SQLAlchemy()
+login_manager = LoginManager()
+csrf = CSRFProtect()
+
+def utcnow():
+    return datetime.now(timezone.utc)
+
+class User(UserMixin, db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    username = db.Column(db.String(40), unique=True, nullable=False)
+    email = db.Column(db.String(255), unique=True, nullable=False)
+    password_hash = db.Column(db.String(255), nullable=False)
+    role = db.Column(db.String(20), default="researcher", nullable=False)
+    is_active = db.Column(db.Boolean, default=True, nullable=False)
+    created_at = db.Column(db.DateTime(timezone=True), default=utcnow)
+    @property
+    def is_admin(self):
+        return self.role in ("admin", "superadmin")
+    @property
+    def is_superadmin(self):
+        return self.role == "superadmin"
+    def set_password(self, value):
+        self.password_hash = generate_password_hash(value)
+    def check_password(self, value):
+        return check_password_hash(self.password_hash, value)
+
+class Investigation(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    title = db.Column(db.String(180), nullable=False)
+    slug = db.Column(db.String(200), unique=True, nullable=False)
+    abstract = db.Column(db.Text, nullable=False)
+    discipline = db.Column(db.String(60), nullable=False)
+    status = db.Column(db.String(20), default="open", nullable=False)
+    visibility = db.Column(db.String(20), default="public", nullable=False)
+    author_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False)
+    created_at = db.Column(db.DateTime(timezone=True), default=utcnow)
+    updated_at = db.Column(db.DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+    author = db.relationship("User", backref="investigations")
+    observations = db.relationship("Observation", backref="investigation", cascade="all, delete-orphan")
+    evidence_items = db.relationship("Evidence", backref="investigation", cascade="all, delete-orphan")
+
+class Observation(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    title = db.Column(db.String(180), nullable=False)
+    body = db.Column(db.Text, nullable=False)
+    discipline = db.Column(db.String(60), nullable=False)
+    visibility = db.Column(db.String(20), default="public", nullable=False)
+    author_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False)
+    investigation_id = db.Column(db.Integer, db.ForeignKey("investigation.id"))
+    created_at = db.Column(db.DateTime(timezone=True), default=utcnow)
+    author = db.relationship("User", backref="observations")
+
+class Evidence(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    label = db.Column(db.String(180), nullable=False)
+    description = db.Column(db.Text, nullable=False)
+    source_url = db.Column(db.String(1000))
+    evidence_type = db.Column(db.String(30), default="supporting")
+    author_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False)
+    investigation_id = db.Column(db.Integer, db.ForeignKey("investigation.id"), nullable=False)
+    created_at = db.Column(db.DateTime(timezone=True), default=utcnow)
+    author = db.relationship("User")
+
+class Comment(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    body = db.Column(db.Text, nullable=False)
+    author_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False)
+    investigation_id = db.Column(db.Integer, db.ForeignKey("investigation.id"), nullable=False)
+    created_at = db.Column(db.DateTime(timezone=True), default=utcnow)
+    author = db.relationship("User")
+
+class Report(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    target_type = db.Column(db.String(30), nullable=False)
+    target_id = db.Column(db.Integer, nullable=False)
+    reason = db.Column(db.Text, nullable=False)
+    reporter_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False)
+    status = db.Column(db.String(20), default="open", nullable=False)
+    created_at = db.Column(db.DateTime(timezone=True), default=utcnow)
+
+class AuditLog(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    actor_id = db.Column(db.Integer, db.ForeignKey("user.id"))
+    action = db.Column(db.String(100), nullable=False)
+    target = db.Column(db.String(200), nullable=False)
+    detail = db.Column(db.Text)
+    created_at = db.Column(db.DateTime(timezone=True), default=utcnow)
+    actor = db.relationship("User")
+
+def log_action(action, target, detail=""):
+    db.session.add(AuditLog(actor_id=current_user.id if current_user.is_authenticated else None,
+                            action=action, target=str(target), detail=detail))
+
+def create_app():
+    app = Flask(__name__)
+    app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "")
+    if not app.config["SECRET_KEY"]:
+        raise RuntimeError("Set a strong SECRET_KEY environment variable before starting AETHER.")
+    db_url = os.environ.get("DATABASE_URL", "sqlite:///aether.db")
+    if db_url.startswith("postgres://"):
+        db_url = db_url.replace("postgres://", "postgresql://", 1)
+    app.config["SQLALCHEMY_DATABASE_URI"] = db_url
+    app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+    app.config["SESSION_COOKIE_HTTPONLY"] = True
+    app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+    app.config["SESSION_COOKIE_SECURE"] = os.environ.get("COOKIE_SECURE", "false").lower() == "true"
+    db.init_app(app)
+    login_manager.init_app(app)
+    login_manager.login_view = "login"
+    login_manager.login_message = "Sign in to continue."
+    csrf.init_app(app)
+
+    @login_manager.user_loader
+    def load_user(user_id):
+        return db.session.get(User, int(user_id))
+
+    with app.app_context():
+        db.create_all()
+        bootstrap_superadmin()
+
+    @app.context_processor
+    def inject_globals():
+        return {"year": utcnow().year, "disciplines": DISCIPLINES}
+
+    @app.after_request
+    def security_headers(response):
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "SAMEORIGIN"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+        return response
+
+    @app.route("/")
+    def home():
+        featured = Investigation.query.filter_by(visibility="public").order_by(Investigation.created_at.desc()).limit(3).all()
+        counts = {"investigations": Investigation.query.filter_by(visibility="public").count(),
+                  "observations": Observation.query.filter_by(visibility="public").count(),
+                  "researchers": User.query.filter_by(is_active=True).count()}
+        return render_template_string(HOME, featured=featured, counts=counts)
+
+    @app.route("/discover")
+    def discover():
+        q = request.args.get("q", "").strip()
+        discipline = request.args.get("discipline", "")
+        query = Investigation.query.filter_by(visibility="public")
+        if q:
+            query = query.filter(db.or_(Investigation.title.ilike(f"%{q}%"), Investigation.abstract.ilike(f"%{q}%")))
+        if discipline in DISCIPLINES:
+            query = query.filter_by(discipline=discipline)
+        items = query.order_by(Investigation.created_at.desc()).limit(100).all()
+        return render_template_string(DISCOVER, items=items, q=q, selected=discipline)
+
+    @app.route("/investigation/<int:item_id>")
+    def investigation(item_id):
+        item = db.get_or_404(Investigation, item_id)
+        if item.visibility != "public" and not (current_user.is_authenticated and (current_user.is_admin or current_user.id == item.author_id)):
+            abort(404)
+        observations = Observation.query.filter_by(investigation_id=item.id, visibility="public").order_by(Observation.created_at.desc()).all()
+        evidence = Evidence.query.filter_by(investigation_id=item.id).order_by(Evidence.created_at.desc()).all()
+        comments = Comment.query.filter_by(investigation_id=item.id).order_by(Comment.created_at.asc()).all()
+        return render_template_string(DETAIL, item=item, observations=observations, evidence=evidence, comments=comments)
+
+    @app.route("/observe", methods=["GET", "POST"])
+    @login_required
+    def observe():
+        if request.method == "POST":
+            title, body = request.form.get("title", "").strip(), request.form.get("body", "").strip()
+            discipline = request.form.get("discipline", "")
+            if not title or not body or discipline not in DISCIPLINES:
+                flash("Please complete all fields.", "error")
+            else:
+                obj = Observation(title=title[:180], body=body, discipline=discipline, author_id=current_user.id)
+                db.session.add(obj); db.session.commit()
+                flash("Your observation has been added to the research commons.", "success")
+                return redirect(url_for("discover"))
+        return render_template_string(OBSERVE)
+
+    @app.route("/investigation/new", methods=["GET", "POST"])
+    @login_required
+    def new_investigation():
+        if request.method == "POST":
+            title, abstract = request.form.get("title", "").strip(), request.form.get("abstract", "").strip()
+            discipline = request.form.get("discipline", "")
+            if not title or not abstract or discipline not in DISCIPLINES:
+                flash("Please complete all fields.", "error")
+            else:
+                import re, secrets
+                slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:150] or "inquiry"
+                slug += "-" + secrets.token_hex(3)
+                obj = Investigation(title=title[:180], slug=slug, abstract=abstract, discipline=discipline, author_id=current_user.id)
+                db.session.add(obj); db.session.commit()
+                flash("Investigation opened. Invite others to examine the question.", "success")
+                return redirect(url_for("investigation", item_id=obj.id))
+        return render_template_string(NEW_INVESTIGATION)
+
+    @app.route("/investigation/<int:item_id>/evidence", methods=["POST"])
+    @login_required
+    def add_evidence(item_id):
+        item = db.get_or_404(Investigation, item_id)
+        label, description = request.form.get("label", "").strip(), request.form.get("description", "").strip()
+        kind = request.form.get("evidence_type", "supporting")
+        if item.visibility != "public" or not label or not description or kind not in ("supporting", "counter"):
+            abort(400)
+        url = request.form.get("source_url", "").strip()
+        if url and urlparse(url).scheme not in ("http", "https"):
+            flash("Source links must begin with https:// or http://.", "error")
+            return redirect(url_for("investigation", item_id=item.id))
+        db.session.add(Evidence(label=label[:180], description=description, source_url=url[:1000], evidence_type=kind,
+                                author_id=current_user.id, investigation_id=item.id))
+        db.session.commit()
+        flash("Evidence submitted for the shared record.", "success")
+        return redirect(url_for("investigation", item_id=item.id))
+
+    @app.route("/investigation/<int:item_id>/comment", methods=["POST"])
+    @login_required
+    def add_comment(item_id):
+        item = db.get_or_404(Investigation, item_id)
+        body = request.form.get("body", "").strip()
+        if item.visibility != "public" or not body or len(body) > 3000:
+            abort(400)
+        db.session.add(Comment(body=body, author_id=current_user.id, investigation_id=item.id))
+        db.session.commit()
+        flash("Discussion added.", "success")
+        return redirect(url_for("investigation", item_id=item.id))
+
+    @app.route("/register", methods=["GET", "POST"])
+    def register():
+        if current_user.is_authenticated:
+            return redirect(url_for("discover"))
+        if request.method == "POST":
+            username = request.form.get("username", "").strip()
+            email = request.form.get("email", "").strip().lower()
+            password = request.form.get("password", "")
+            if len(username) < 3 or len(username) > 40 or len(password) < 12 or "@" not in email:
+                flash("Use a username of 3–40 characters, a valid email and a password of at least 12 characters.", "error")
+            elif User.query.filter(db.or_(User.username == username, User.email == email)).first():
+                flash("That username or email is already registered.", "error")
+            else:
+                user = User(username=username, email=email, role="researcher")
+                user.set_password(password)
+                db.session.add(user); db.session.commit()
+                login_user(user)
+                flash("Welcome to AETHER. Your research journey begins here.", "success")
+                return redirect(url_for("discover"))
+        return render_template_string(AUTH, mode="register")
+
+    @app.route("/login", methods=["GET", "POST"])
+    def login():
+        if current_user.is_authenticated:
+            return redirect(url_for("admin_dashboard") if current_user.is_admin else url_for("discover"))
+        if request.method == "POST":
+            identity = request.form.get("identity", "").strip()
+            user = User.query.filter(db.or_(User.username == identity, User.email == identity.lower())).first()
+            if user and user.is_active and user.check_password(request.form.get("password", "")):
+                login_user(user, remember=bool(request.form.get("remember")))
+                return redirect(url_for("admin_dashboard") if user.is_admin else url_for("discover"))
+            flash("Sign-in failed. Check your details or account status.", "error")
+        return render_template_string(AUTH, mode="login")
+
+    @app.route("/logout", methods=["POST"])
+    @login_required
+    def logout():
+        logout_user()
+        flash("You have signed out.", "success")
+        return redirect(url_for("home"))
+
+    def admin_required(superadmin=False):
+        def decorator(fn):
+            @wraps(fn)
+            @login_required
+            def wrapped(*args, **kwargs):
+                if not current_user.is_admin or (superadmin and not current_user.is_superadmin):
+                    abort(403)
+                return fn(*args, **kwargs)
+            return wrapped
+        return decorator
+
+    @app.route("/admin")
+    @admin_required()
+    def admin_dashboard():
+        stats = {"investigations": Investigation.query.count(), "observations": Observation.query.count(),
+                 "researchers": User.query.count(), "reports": Report.query.filter_by(status="open").count()}
+        investigations = Investigation.query.order_by(Investigation.created_at.desc()).limit(12).all()
+        users = User.query.order_by(User.created_at.desc()).limit(12).all()
+        reports = Report.query.filter_by(status="open").order_by(Report.created_at.desc()).limit(10).all()
+        logs = AuditLog.query.order_by(AuditLog.created_at.desc()).limit(12).all()
+        return render_template_string(ADMIN, stats=stats, investigations=investigations, users=users, reports=reports, logs=logs)
+
+    @app.post("/admin/investigation/<int:item_id>/visibility")
+    @admin_required()
+    def admin_visibility(item_id):
+        item = db.get_or_404(Investigation, item_id)
+        item.visibility = "private" if item.visibility == "public" else "public"
+        log_action("visibility_changed", f"investigation:{item.id}", item.visibility)
+        db.session.commit()
+        flash(f"Investigation is now {item.visibility}.", "success")
+        return redirect(url_for("admin_dashboard"))
+
+    @app.post("/admin/investigation/<int:item_id>/delete")
+    @admin_required()
+    def admin_delete_investigation(item_id):
+        item = db.get_or_404(Investigation, item_id)
+        title = item.title
+        log_action("investigation_deleted", f"investigation:{item.id}", title)
+        db.session.delete(item); db.session.commit()
+        flash("Investigation and its attached records were deleted.", "success")
+        return redirect(url_for("admin_dashboard"))
+
+    @app.post("/admin/user/<int:user_id>/status")
+    @admin_required()
+    def admin_user_status(user_id):
+        user = db.get_or_404(User, user_id)
+        if user.is_superadmin:
+            abort(403)
+        user.is_active = not user.is_active
+        log_action("account_status_changed", f"user:{user.id}", "active" if user.is_active else "suspended")
+        db.session.commit()
+        flash("Account status updated.", "success")
+        return redirect(url_for("admin_dashboard"))
+
+    @app.post("/admin/user/<int:user_id>/role")
+    @admin_required(superadmin=True)
+    def admin_user_role(user_id):
+        user = db.get_or_404(User, user_id)
+        role = request.form.get("role")
+        if user.is_superadmin or role not in ("researcher", "admin"):
+            abort(403)
+        user.role = role
+        log_action("role_changed", f"user:{user.id}", role)
+        db.session.commit()
+        flash("User role updated.", "success")
+        return redirect(url_for("admin_dashboard"))
+
+    @app.post("/admin/report/<int:report_id>/resolve")
+    @admin_required()
+    def admin_resolve_report(report_id):
+        report = db.get_or_404(Report, report_id)
+        report.status = "resolved"
+        log_action("report_resolved", f"report:{report.id}")
+        db.session.commit()
+        flash("Report marked as resolved.", "success")
+        return redirect(url_for("admin_dashboard"))
+
+    @app.route("/admin/observation/<int:observation_id>/delete", methods=["POST"])
+    @admin_required()
+    def admin_delete_observation(observation_id):
+        obj = db.get_or_404(Observation, observation_id)
+        log_action("observation_deleted", f"observation:{obj.id}", obj.title)
+        db.session.delete(obj); db.session.commit()
+        flash("Observation deleted.", "success")
+        return redirect(url_for("admin_dashboard"))
+
+    @app.route("/admin/evidence/<int:evidence_id>/delete", methods=["POST"])
+    @admin_required()
+    def admin_delete_evidence(evidence_id):
+        obj = db.get_or_404(Evidence, evidence_id)
+        log_action("evidence_deleted", f"evidence:{obj.id}", obj.label)
+        db.session.delete(obj); db.session.commit()
+        flash("Evidence deleted.", "success")
+        return redirect(url_for("admin_dashboard"))
+
+    @app.route("/admin/comment/<int:comment_id>/delete", methods=["POST"])
+    @admin_required()
+    def admin_delete_comment(comment_id):
+        obj = db.get_or_404(Comment, comment_id)
+        log_action("comment_deleted", f"comment:{obj.id}")
+        db.session.delete(obj); db.session.commit()
+        flash("Comment deleted.", "success")
+        return redirect(url_for("admin_dashboard"))
+
+    @app.route("/report/<kind>/<int:target_id>", methods=["POST"])
+    @login_required
+    def report_item(kind, target_id):
+        reason = request.form.get("reason", "").strip()
+        if kind not in ("investigation", "observation", "evidence", "comment") or not reason:
+            abort(400)
+        db.session.add(Report(target_type=kind, target_id=target_id, reason=reason[:2000], reporter_id=current_user.id))
+        db.session.commit()
+        flash("Report submitted for administrator review.", "success")
+        return redirect(request.referrer or url_for("discover"))
+
+    @app.route("/health")
+    def health():
+        return jsonify({"status": "ok", "service": "AETHER", "time": utcnow().isoformat()})
+
+    @app.errorhandler(403)
+    def forbidden(_):
+        return render_template_string(ERROR, code=403, message="This area is restricted."), 403
+    @app.errorhandler(404)
+    def not_found(_):
+        return render_template_string(ERROR, code=404, message="This page is not in the observable universe."), 404
+    return app
+
+def bootstrap_superadmin():
+    username = os.environ.get("ADMIN_USERNAME", "").strip()
+    email = os.environ.get("ADMIN_EMAIL", "").strip().lower()
+    password = os.environ.get("ADMIN_PASSWORD", "")
+    if not (username and email and password):
+        return
+    existing = User.query.filter(db.or_(User.username == username, User.email == email)).first()
+    if existing:
+        if existing.role != "superadmin":
+            raise RuntimeError("Configured root administrator already exists without superadmin role. Resolve this manually; refusing privilege escalation.")
+        return
+    if len(password) < 16:
+        raise RuntimeError("ADMIN_PASSWORD must be at least 16 characters.")
+    root = User(username=username, email=email, role="superadmin", is_active=True)
+    root.set_password(password)
+    db.session.add(root)
+    db.session.commit()
+
+DISCIPLINES = ["Arts & Humanities", "Biology", "Chemistry", "Computer Science", "Earth & Environment",
+               "Economics", "Engineering", "Mathematics", "Medicine & Health", "Physics",
+               "Psychology", "Social Sciences", "Interdisciplinary"]
+
+CSS = """
+@import url('https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&family=Space+Grotesk:wght@400;500;600;700&display=swap');
+:root{--bg:#070b14;--panel:#0d1422;--panel2:#111c2d;--line:rgba(161,190,230,.13);--text:#edf4ff;--muted:#91a2bc;--cyan:#7ce9ed;--violet:#a995ff;--gold:#f4d69b;--green:#a3e6c1}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:radial-gradient(ellipse at 80% -10%,rgba(87,104,190,.18),transparent 42%),radial-gradient(ellipse at 10% 30%,rgba(45,185,188,.07),transparent 35%),var(--bg);color:var(--text);font-family:Manrope, sans-serif;line-height:1.65;min-height:100vh}body:before{content:"";position:fixed;inset:0;pointer-events:none;opacity:.18;background-image:linear-gradient(rgba(130,165,215,.06) 1px,transparent 1px),linear-gradient(90deg,rgba(130,165,215,.06) 1px,transparent 1px);background-size:54px 54px;mask-image:linear-gradient(to bottom,black,transparent 85%);z-index:-1}
+a{color:inherit;text-decoration:none}button,input,textarea,select{font:inherit}.wrap{width:min(1160px,calc(100% - 44px));margin:auto}.nav{height:78px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line);position:relative;z-index:5}.brand{display:flex;gap:12px;align-items:center;font:700 20px 'Space Grotesk';letter-spacing:.2em}.sigil{width:34px;height:34px;border:1px solid rgba(124,233,237,.5);border-radius:11px;display:grid;place-items:center;color:var(--cyan);box-shadow:0 0 25px #7ce9ed25}.links{display:flex;gap:25px;align-items:center;color:var(--muted);font-size:13px}.links a:hover{color:var(--cyan)}.btn{border:1px solid rgba(124,233,237,.35);border-radius:999px;padding:11px 18px;color:var(--text);background:linear-gradient(120deg,rgba(124,233,237,.13),rgba(169,149,255,.12));cursor:pointer;display:inline-flex;gap:9px;align-items:center;justify-content:center;transition:.25s}.btn:hover{transform:translateY(-2px);border-color:var(--cyan);box-shadow:0 8px 30px #7ce9ed1c}.btn.primary{background:linear-gradient(110deg,#8cebed,#b7a7ff);color:#07101b;border:0;font-weight:800}.btn.danger{border-color:#ff8c9b55;color:#ff9ba8}.eyebrow{font:500 11px 'DM Mono';letter-spacing:.22em;text-transform:uppercase;color:var(--cyan)}h1,h2,h3{font-family:'Space Grotesk';line-height:1.13;letter-spacing:-.035em}h1{font-size:clamp(44px,7vw,84px);margin:18px 0}h2{font-size:clamp(29px,4vw,44px)}h3{font-size:21px}.muted{color:var(--muted)}.hero{padding:105px 0 80px;position:relative;overflow:hidden}.hero-grid{display:grid;grid-template-columns:1.2fr .8fr;gap:60px;align-items:center}.hero p{max-width:620px;color:#a9b8cd;font-size:17px}.hero h1 span{background:linear-gradient(95deg,#effaff 10%,#7ce9ed 48%,#b6a5ff 92%);background-clip:text;color:transparent}.orbital{height:390px;position:relative;display:grid;place-items:center}.orbit{position:absolute;border:1px solid rgba(124,233,237,.24);border-radius:50%;animation:spin 26s linear infinite}.orbit.one{width:330px;height:330px}.orbit.two{width:245px;height:245px;animation-direction:reverse;animation-duration:19s;border-color:#ae9cff44}.orbit.three{width:160px;height:160px;animation-duration:13s}.orbit:after{content:"";position:absolute;width:8px;height:8px;border-radius:50%;background:var(--cyan);box-shadow:0 0 20px var(--cyan);top:18%;left:12%}.core{width:112px;height:112px;border-radius:32px;display:grid;place-items:center;background:radial-gradient(circle at 30% 20%,#273e58,#101b2c 65%);border:1px solid #7ce9ed66;box-shadow:0 0 80px #7ce9ed26,inset 0 0 30px #7ce9ed13;font:700 42px 'Space Grotesk';color:var(--cyan);animation:pulse 4s ease-in-out infinite}.float-label{position:absolute;font:10px 'DM Mono';color:#a7bdd2;letter-spacing:.12em}.fl1{top:12%;right:0}.fl2{bottom:13%;left:0}.fl3{bottom:24%;right:3%}@keyframes spin{to{transform:rotate(360deg)}}@keyframes pulse{50%{transform:scale(1.06);box-shadow:0 0 100px #7ce9ed3c}}@keyframes rise{from{opacity:0;transform:translateY(18px)}to{opacity:1;transform:translateY(0)}}.reveal{animation:rise .8s both}.section{padding:70px 0}.section-head{display:flex;align-items:end;justify-content:space-between;gap:20px;margin-bottom:28px}.stats{display:grid;grid-template-columns:repeat(3,1fr);border:1px solid var(--line);border-radius:20px;background:#0d14228c;overflow:hidden}.stat{padding:25px 30px;border-right:1px solid var(--line)}.stat:last-child{border:0}.stat strong{display:block;font:600 32px 'Space Grotesk';color:var(--cyan)}.stat span{font:10px 'DM Mono';letter-spacing:.13em;color:var(--muted);text-transform:uppercase}.cards{display:grid;grid-template-columns:repeat(3,1fr);gap:17px}.card{border:1px solid var(--line);background:linear-gradient(145deg,#111b2bdb,#0b1220e8);border-radius:19px;padding:23px;transition:.28s;position:relative;overflow:hidden}.card:hover{transform:translateY(-5px);border-color:#7ce9ed55;box-shadow:0 18px 45px #0005}.card:before{content:"";position:absolute;width:130px;height:130px;right:-75px;top:-75px;border-radius:50%;background:#7ce9ed0c;filter:blur(3px)}.tag{font:10px 'DM Mono';text-transform:uppercase;letter-spacing:.13em;color:var(--cyan)}.card h3{margin:12px 0}.card p{color:var(--muted);font-size:13px}.meta{font:10px 'DM Mono';color:#7f92ad;margin-top:18px}.searchbar,.field{background:#0c1524;border:1px solid var(--line);border-radius:12px;color:var(--text);padding:13px 15px;width:100%;outline:none}.searchbar:focus,.field:focus{border-color:#7ce9ed88;box-shadow:0 0 0 3px #7ce9ed12}.form-card{max-width:680px;margin:65px auto;padding:34px;border:1px solid var(--line);border-radius:22px;background:#0e1726}.form-card label{display:block;margin:16px 0 7px;color:#bdcce0;font-size:12px}.form-card textarea{min-height:150px;resize:vertical}.flash{padding:12px 16px;border-radius:12px;margin:14px 0;background:#162c36;border:1px solid #7ce9ed44;color:#c5f8f2;font-size:13px}.flash.error{background:#301b27;border-color:#ff8c9b55;color:#ffc1ca}.toolbar{display:flex;gap:12px;flex-wrap:wrap;margin:20px 0}.table-wrap{overflow:auto;border:1px solid var(--line);border-radius:16px}.table{width:100%;border-collapse:collapse;min-width:680px;font-size:12px}.table th,.table td{text-align:left;padding:13px 15px;border-bottom:1px solid var(--line);vertical-align:middle}.table th{font:10px 'DM Mono';color:var(--muted);text-transform:uppercase;letter-spacing:.1em}.inline{display:inline}.small{font-size:11px}.pill{display:inline-block;border:1px solid var(--line);border-radius:99px;padding:4px 9px;color:var(--muted);font:10px 'DM Mono'}.panel{border:1px solid var(--line);border-radius:18px;background:#0e1726;padding:22px;margin:20px 0}.footer{border-top:1px solid var(--line);padding:35px 0;color:#7789a2;font-size:11px;margin-top:70px}.footer .wrap{display:flex;justify-content:space-between;gap:20px}.admin-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:13px}.admin-stat{padding:20px;border:1px solid var(--line);border-radius:15px;background:#101a2a}.admin-stat strong{font:600 30px 'Space Grotesk';display:block;color:var(--cyan)}.admin-stat span{font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.12em}.action-form{display:inline-flex;gap:5px;align-items:center}.action-form button{font-size:10px;padding:6px 9px}.empty{padding:40px;text-align:center;color:var(--muted);border:1px dashed var(--line);border-radius:18px}.section-title{display:flex;justify-content:space-between;align-items:center;gap:15px}.prose{white-space:pre-wrap;color:#c2cede}.split{display:grid;grid-template-columns:1fr 300px;gap:25px}.mobile-menu{display:none}
+@media(max-width:850px){.hero-grid{grid-template-columns:1fr}.orbital{height:280px}.orbit.one{width:260px;height:260px}.orbit.two{width:195px;height:195px}.orbit.three{width:130px;height:130px}.cards{grid-template-columns:repeat(2,1fr)}.admin-grid{grid-template-columns:repeat(2,1fr)}.split{grid-template-columns:1fr}.links{gap:12px}}@media(max-width:600px){.wrap{width:min(100% - 30px,1160px)}.nav{height:auto;min-height:70px;flex-wrap:wrap;padding:13px 0}.links{width:100%;justify-content:space-between;flex-wrap:wrap;padding:10px 0 2px;font-size:11px}.hero{padding:70px 0 45px}.hero-grid{gap:20px}.orbital{height:240px}.cards{grid-template-columns:1fr}.stats{grid-template-columns:1fr}.stat{border-right:0;border-bottom:1px solid var(--line)}.stat:last-child{border-bottom:0}.admin-grid{grid-template-columns:repeat(2,1fr)}.form-card{padding:23px;margin:35px auto}.section{padding:45px 0}.footer .wrap{display:block}.section-head{display:block}}
+@media(prefers-reduced-motion:reduce){*,*:before,*:after{animation-duration:.01ms!important;animation-iteration-count:1!important;scroll-behavior:auto!important;transition:none!important}}
+"""
+
+BASE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#070b14"><meta name="description" content="AETHER — an open research commons for questions, evidence and discovery."><title>{{ title or 'AETHER — The Open Research Commons' }}</title><style>""" + CSS + """</style></head><body><div class="wrap"><nav class="nav"><a class="brand" href="/"><span class="sigil">✳</span>AETHER</a><div class="links"><a href="/discover">Discover</a><a href="/observe">Observations</a>{% if current_user.is_authenticated %}{% if current_user.is_admin %}<a href="/admin">Control room</a>{% endif %}<span class="small">Hi, {{ current_user.username }}</span><form class="inline" method="post" action="/logout"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn" type="submit">Sign out</button></form>{% else %}<a href="/login">Sign in</a><a class="btn" href="/register">Join the commons ↗</a>{% endif %}</div></nav>{% with messages=get_flashed_messages(with_categories=true) %}{% for category,message in messages %}<div class="flash {{ category }}">{{ message }}</div>{% endfor %}{% endwith %}</div>{{ content|safe }}<footer class="footer"><div class="wrap"><span>© {{ year }} AETHER · THE OPEN RESEARCH COMMONS</span><span>Curiosity is a beginning. Evidence is a path.</span></div></footer><script>document.querySelectorAll('form[data-confirm]').forEach(function(f){f.addEventListener('submit',function(e){if(!confirm(f.dataset.confirm)){e.preventDefault()}})});</script></body></html>"""
+
+def page(content, title=None, **kwargs):
+    return render_template_string(BASE, content=render_template_string(content, **kwargs), title=title)
+
+HOME = """<main class="wrap"><section class="hero"><div class="hero-grid"><div class="reveal"><div class="eyebrow">A living atlas of human inquiry · 01 / ∞</div><h1>Questions are<br>the <span>beginning.</span></h1><p>AETHER is an open research commons where curious minds turn observations into investigations, test ideas against evidence, and build knowledge across disciplines.</p><div class="toolbar"><a class="btn primary" href="/discover">Explore the commons ↗</a><a class="btn" href="/register">Contribute an idea</a></div><div class="muted small">OPEN KNOWLEDGE · SHARED EVIDENCE · INTERDISCIPLINARY DISCOVERY</div></div><div class="orbital"><div class="orbit one"></div><div class="orbit two"></div><div class="orbit three"></div><div class="core">A</div><span class="float-label fl1">SIGNAL / 001</span><span class="float-label fl2">IDEAS IN ORBIT</span><span class="float-label fl3">DISCOVERY ENGINE</span></div></div></section><section class="section"><div class="stats"><div class="stat"><strong>{{ counts.investigations }}</strong><span>Open investigations</span></div><div class="stat"><strong>{{ counts.observations }}</strong><span>Shared observations</span></div><div class="stat"><strong>{{ counts.researchers }}</strong><span>Researchers</span></div></div></section><section class="section"><div class="section-head"><div><div class="eyebrow">Recently opened</div><h2>Ideas worth examining.</h2></div><a class="btn" href="/discover">View all ↗</a></div>{% if featured %}<div class="cards">{% for item in featured %}<a class="card" href="/investigation/{{ item.id }}"><span class="tag">{{ item.discipline }}</span><h3>{{ item.title }}</h3><p>{{ item.abstract[:145] }}{% if item.abstract|length > 145 %}…{% endif %}</p><div class="meta">OPENED BY {{ item.author.username|upper }} · {{ item.created_at.strftime('%d %b %Y') }}</div></a>{% endfor %}</div>{% else %}<div class="empty">The first investigation is waiting to be opened. <a href="/register">Start one ↗</a></div>{% endif %}</section><section class="section"><div class="eyebrow">The AETHER method</div><h2>From a small observation<br>to a larger understanding.</h2><div class="cards"><div class="card"><span class="tag">01 / Notice</span><h3>Observe carefully.</h3><p>Record patterns, anomalies and questions from the world around you.</p></div><div class="card"><span class="tag">02 / Investigate</span><h3>Make the question testable.</h3><p>Open an investigation and invite perspectives beyond your own discipline.</p></div><div class="card"><span class="tag">03 / Examine</span><h3>Let evidence speak.</h3><p>Contribute sources, supporting evidence and counter-evidence. Revise when warranted.</p></div></div></section></main>"""
+
+DISCOVER = """<main class="wrap section"><div class="eyebrow">The research commons / index</div><h1 style="font-size:clamp(40px,6vw,66px)">Explore the unknown.</h1><p class="muted">Search open investigations across the disciplines. Every good question is welcome; every claim deserves examination.</p><form class="toolbar" method="get"><input class="searchbar" style="max-width:450px" name="q" value="{{ q }}" placeholder="Search questions, ideas, fields…"><select class="field" style="max-width:240px" name="discipline"><option value="">All disciplines</option>{% for d in disciplines %}<option {% if selected==d %}selected{% endif %}>{{ d }}</option>{% endfor %}</select><button class="btn primary">Search ↗</button></form><div class="section-head"><span class="tag">{{ items|length }} RESULTS</span>{% if current_user.is_authenticated %}<a class="btn" href="/investigation/new">＋ Open investigation</a>{% else %}<a class="btn" href="/register">Contribute ↗</a>{% endif %}</div>{% if items %}<div class="cards">{% for item in items %}<a class="card" href="/investigation/{{ item.id }}"><span class="tag">{{ item.discipline }}</span><h3>{{ item.title }}</h3><p>{{ item.abstract[:175] }}{% if item.abstract|length>175 %}…{% endif %}</p><div class="meta">{{ item.author.username }} · {{ item.created_at.strftime('%d %b %Y') }}</div></a>{% endfor %}</div>{% else %}<div class="empty">No investigations match this search yet. Try another term or open a new question.</div>{% endif %}</main>"""
+
+AUTH = """<main class="wrap"><section class="form-card"><div class="eyebrow">AETHER / ACCESS</div><h2>{{ 'Create your researcher profile' if mode=='register' else 'Welcome back.' }}</h2><p class="muted">{{ 'Join a global commons of curiosity and careful inquiry.' if mode=='register' else 'Return to the questions you are exploring.' }}</p><form method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">{% if mode=='register' %}<label>Username</label><input class="field" name="username" required minlength="3" maxlength="40" autocomplete="username"><label>Email address</label><input class="field" type="email" name="email" required autocomplete="email">{% else %}<label>Username or email</label><input class="field" name="identity" required autocomplete="username">{% endif %}<label>Password</label><input class="field" type="password" name="password" required minlength="{{ 12 if mode=='register' else 1 }}" autocomplete="{{ 'new-password' if mode=='register' else 'current-password' }}">{% if mode=='login' %}<label><input type="checkbox" name="remember"> Keep me signed in</label>{% endif %}<div class="toolbar"><button class="btn primary">{{ 'Create account ↗' if mode=='register' else 'Sign in ↗' }}</button></div></form><p class="muted small">{% if mode=='register' %}Already a member? <a href="/login">Sign in</a>.{% else %}New to AETHER? <a href="/register">Create a profile</a>.{% endif %}</p></section></main>"""
+
+OBSERVE = """<main class="wrap"><section class="form-card"><div class="eyebrow">Field notes / contribution</div><h2>Record an observation.</h2><p class="muted">A clear observation can become the seed of an investigation.</p><form method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><label>Observation title</label><input class="field" name="title" maxlength="180" required><label>Discipline</label><select class="field" name="discipline">{% for d in disciplines %}<option>{{ d }}</option>{% endfor %}</select><label>What did you observe?</label><textarea class="field" name="body" required></textarea><div class="toolbar"><button class="btn primary">Add to commons ↗</button></div></form></section></main>"""
+
+NEW_INVESTIGATION = """<main class="wrap"><section class="form-card"><div class="eyebrow">Research protocol / new inquiry</div><h2>Open an investigation.</h2><p class="muted">State the question clearly. Leave room for others to challenge, refine and extend it.</p><form method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><label>Working title</label><input class="field" name="title" maxlength="180" required><label>Primary discipline</label><select class="field" name="discipline">{% for d in disciplines %}<option>{{ d }}</option>{% endfor %}</select><label>Question, context and initial hypothesis</label><textarea class="field" name="abstract" required></textarea><div class="toolbar"><button class="btn primary">Open investigation ↗</button></div></form></section></main>"""
+
+DETAIL = """<main class="wrap section"><a class="muted small" href="/discover">← Back to discovery</a><div class="section" style="padding-bottom:15px"><div class="eyebrow">{{ item.discipline }} / INVESTIGATION #{{ '%04d'|format(item.id) }}</div><h1 style="font-size:clamp(38px,6vw,65px)">{{ item.title }}</h1><p class="muted">Opened by {{ item.author.username }} · {{ item.created_at.strftime('%d %B %Y') }}</p><div class="panel prose">{{ item.abstract }}</div></div><div class="split"><div><div class="section-title"><h2>Evidence ledger</h2><span class="pill">{{ evidence|length }} entries</span></div>{% for e in evidence %}<div class="card" style="margin:12px 0"><span class="tag">{{ 'COUNTER-EVIDENCE' if e.evidence_type=='counter' else 'SUPPORTING EVIDENCE' }}</span><h3>{{ e.label }}</h3><p>{{ e.description }}</p>{% if e.source_url %}<a class="small" style="color:var(--cyan)" href="{{ e.source_url }}" target="_blank" rel="noopener noreferrer">Open source ↗</a>{% endif %}<div class="meta">CONTRIBUTED BY {{ e.author.username }}</div></div>{% else %}<div class="empty">No evidence has been submitted yet.</div>{% endfor %}{% if current_user.is_authenticated %}<div class="panel"><h3>Contribute evidence</h3><form method="post" action="/investigation/{{ item.id }}/evidence"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><label class="small">Entry title</label><input class="field" name="label" required><label class="small">Type</label><select class="field" name="evidence_type"><option value="supporting">Supporting evidence</option><option value="counter">Counter-evidence</option></select><label class="small">Description and reasoning</label><textarea class="field" name="description" required></textarea><label class="small">Source URL (optional)</label><input class="field" type="url" name="source_url" placeholder="https://…"><div class="toolbar"><button class="btn primary">Submit evidence</button></div></form></div>{% endif %}<h2>Observations</h2>{% for o in observations %}<div class="panel"><span class="tag">{{ o.discipline }}</span><h3>{{ o.title }}</h3><p class="prose">{{ o.body }}</p><div class="meta">{{ o.author.username }}</div></div>{% else %}<div class="empty">No linked observations yet.</div>{% endfor %}</div><aside><div class="panel"><div class="eyebrow">Discussion</div><h3>Think together.</h3>{% if current_user.is_authenticated %}<form method="post" action="/investigation/{{ item.id }}/comment"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><textarea class="field" name="body" maxlength="3000" required placeholder="Add a considered comment…"></textarea><div class="toolbar"><button class="btn">Post comment</button></div></form>{% else %}<p class="muted small">Sign in to join the discussion.</p><a class="btn" href="/login">Sign in</a>{% endif %}{% for c in comments %}<div style="border-top:1px solid var(--line);padding:12px 0"><div class="small">{{ c.author.username }}</div><p class="muted small">{{ c.body }}</p></div>{% endfor %}</div></aside></div></main>"""
+
+ADMIN = """<main class="wrap section"><div class="eyebrow">AETHER / ROOT CONTROL ROOM</div><div class="section-title"><div><h1 style="font-size:clamp(38px,5vw,60px)">Command centre.</h1><p class="muted">Signed in as {{ current_user.username }} · <span class="pill">SUPER ADMINISTRATOR</span></p></div><span class="tag">SYSTEM AUTHORITY / ACTIVE</span></div><div class="admin-grid">{% for key,label in [('investigations','Investigations'),('observations','Observations'),('researchers','Accounts'),('reports','Open reports')] %}<div class="admin-stat"><strong>{{ stats[key] }}</strong><span>{{ label }}</span></div>{% endfor %}</div><section class="section"><div class="section-title"><h2>Investigations</h2><span class="pill">Visibility & removal</span></div><div class="table-wrap"><table class="table"><tr><th>Title / author</th><th>Discipline</th><th>Visibility</th><th>Controls</th></tr>{% for i in investigations %}<tr><td><a href="/investigation/{{ i.id }}">{{ i.title }}</a><div class="muted small">{{ i.author.username }}</div></td><td>{{ i.discipline }}</td><td><span class="pill">{{ i.visibility }}</span></td><td><form class="action-form" method="post" action="/admin/investigation/{{ i.id }}/visibility"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn">Make {{ 'private' if i.visibility=='public' else 'public' }}</button></form><form class="action-form" data-confirm="Permanently delete this investigation and its linked records?" method="post" action="/admin/investigation/{{ i.id }}/delete"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn danger">Delete</button></form></td></tr>{% else %}<tr><td colspan="4">No investigations yet.</td></tr>{% endfor %}</table></div></section><section class="section"><div class="section-title"><h2>Researcher accounts</h2><span class="pill">Account oversight</span></div><div class="table-wrap"><table class="table"><tr><th>Researcher</th><th>Role</th><th>Status</th><th>Controls</th></tr>{% for u in users %}<tr><td>{{ u.username }}<div class="muted small">{{ u.email }}</div></td><td>{{ u.role }}</td><td>{{ 'Active' if u.is_active else 'Suspended' }}</td><td>{% if not u.is_superadmin %}<form class="action-form" data-confirm="Change this account's access status?" method="post" action="/admin/user/{{ u.id }}/status"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn">{{ 'Suspend' if u.is_active else 'Restore' }}</button></form>{% if current_user.is_superadmin %}<form class="action-form" method="post" action="/admin/user/{{ u.id }}/role"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><select class="field" style="width:auto;padding:5px" name="role"><option value="researcher" {% if u.role=='researcher' %}selected{% endif %}>Researcher</option><option value="admin" {% if u.role=='admin' %}selected{% endif %}>Admin</option></select><button class="btn">Set role</button></form>{% endif %}{% else %}<span class="pill">Protected root</span>{% endif %}</td></tr>{% endfor %}</table></div></section><section class="section"><div class="section-title"><h2>Reports queue</h2><span class="pill">Community safety</span></div><div class="table-wrap"><table class="table"><tr><th>Target</th><th>Reason</th><th>Submitted</th><th>Action</th></tr>{% for r in reports %}<tr><td>{{ r.target_type }} #{{ r.target_id }}</td><td>{{ r.reason }}</td><td>{{ r.created_at.strftime('%d %b %Y') }}</td><td><form method="post" action="/admin/report/{{ r.id }}/resolve"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn">Resolve</button></form></td></tr>{% else %}<tr><td colspan="4">No open reports.</td></tr>{% endfor %}</table></div></section><section class="section"><h2>Recent audit trail</h2><div class="table-wrap"><table class="table"><tr><th>Time</th><th>Administrator</th><th>Action</th><th>Target</th><th>Details</th></tr>{% for l in logs %}<tr><td>{{ l.created_at.strftime('%d %b %H:%M') }}</td><td>{{ l.actor.username if l.actor else 'System' }}</td><td>{{ l.action }}</td><td>{{ l.target }}</td><td>{{ l.detail or '—' }}</td></tr>{% else %}<tr><td colspan="5">No actions recorded yet.</td></tr>{% endfor %}</table></div></section></main>"""
+
+ERROR = """<main class="wrap section"><div class="eyebrow">AETHER / SYSTEM RESPONSE</div><h1>{{ code }}</h1><h2>{{ message }}</h2><a class="btn" href="/">Return to observatory ↗</a></main>"""
+
+app = create_app()
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
