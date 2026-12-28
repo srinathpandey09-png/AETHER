@@ -82,6 +82,36 @@ class AetherSmokeTests(unittest.TestCase):
         with flask_app.app_context():
             self.assertIsNone(User.query.filter_by(username="researcher_one").first())
 
+    def test_account_danger_zone_forms_include_valid_csrf_tokens(self):
+        self.register_user()
+        flask_app.config["WTF_CSRF_ENABLED"] = True
+        settings = self.client.get("/settings")
+        self.assertEqual(settings.status_code, 200)
+        import re
+        tokens = re.findall(rb'name="csrf_token" value="([^"]+)"', settings.data)
+        self.assertGreaterEqual(len(tokens), 3)
+        token = tokens[0]
+        for path, payload in (
+            ("/account/delete", {
+                "password": "wrong-password",
+                "confirm_email": "researcher@example.org",
+            }),
+            ("/account/deactivate", {
+                "password": "wrong-password",
+            }),
+        ):
+            response = self.client.post(path, data={**payload, "csrf_token": token})
+            self.assertEqual(response.status_code, 302, path)
+        flask_app.config["WTF_CSRF_ENABLED"] = False
+
+    def test_static_aether_brand_assets_exist(self):
+        icon = self.client.get("/static/aether-icon.svg")
+        self.assertEqual(icon.status_code, 200)
+        self.assertIn(b"<svg", icon.data)
+        manifest = self.client.get("/static/aether.webmanifest")
+        self.assertEqual(manifest.status_code, 200)
+        self.assertIn(b"AETHER", manifest.data)
+
     def test_administrator_suspension_has_formal_message(self):
         with flask_app.app_context():
             user = User(username="suspended_user", email="suspended@example.org",
