@@ -328,7 +328,7 @@ class MainActivity : Activity() {
             setTextColor(softText)
             setPadding(0, dp(14), 0, 0)
         })
-        scroll.addView(outer, ScrollView.LayoutParams(-1, -2))
+        scroll.addView(outer, android.view.ViewGroup.LayoutParams(-1, -2))
         return scroll
     }
 
