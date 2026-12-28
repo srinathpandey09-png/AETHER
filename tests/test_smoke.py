@@ -35,6 +35,13 @@ class AetherSmokeTests(unittest.TestCase):
             response = self.client.get(path)
             self.assertEqual(response.status_code, 200, path)
 
+    def test_about_page_is_public_and_has_contact_information(self):
+        response = self.client.get("/about")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"What is AETHER?", response.data)
+        self.assertIn(b"mailto:srinathpandey09@gmail.com", response.data)
+        self.assertIn(b"What AETHER is", response.data)
+
     def test_health_payload(self):
         response = self.client.get("/health")
         self.assertEqual(response.get_json()["service"], "AETHER")
