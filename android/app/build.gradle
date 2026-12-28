@@ -2,14 +2,27 @@ plugins {
     id 'com.android.application'
     id 'org.jetbrains.kotlin.android'
 }
+
 android {
     namespace 'org.aether.research'
     compileSdk 35
+
     defaultConfig {
         applicationId 'org.aether.research'
         minSdk 23
         targetSdk 35
         versionCode 1
         versionName '1.0.0'
+    }
+
+    // Keep Java and Kotlin bytecode targets aligned. Android's default Java
+    // target is 1.8; Kotlin was using the JDK 17 default, which fails validation.
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = '17'
     }
 }
