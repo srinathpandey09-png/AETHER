@@ -155,6 +155,13 @@ def create_app():
     def load_user(user_id):
         return db.session.get(User, int(user_id))
 
+    @app.before_request
+    def enforce_account_status():
+        if current_user.is_authenticated and not current_user.is_active:
+            logout_user()
+            flash("ACCOUNT ACCESS SUSPENDED — Your AETHER account is currently unavailable because an administrator has suspended access. If you believe this is an error, contact the AETHER administration team.", "error")
+            return redirect(url_for("login"))
+
     with app.app_context():
         db.create_all()
         bootstrap_superadmin()
