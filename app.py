@@ -110,6 +110,7 @@ def log_action(action, target, detail=""):
 
 def create_app():
     app = Flask(__name__)
+    os.makedirs(app.instance_path, exist_ok=True)
     app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "")
     if not app.config["SECRET_KEY"]:
         raise RuntimeError("Set a strong SECRET_KEY environment variable before starting AETHER.")
@@ -304,13 +305,13 @@ def create_app():
     def admin_dashboard():
         stats = {"investigations": Investigation.query.count(), "observations": Observation.query.count(),
                  "researchers": User.query.count(), "reports": Report.query.filter_by(status="open").count()}
-        investigations = Investigation.query.order_by(Investigation.created_at.desc()).limit(12).all()
-        users = User.query.order_by(User.created_at.desc()).limit(12).all()
-        observations = Observation.query.order_by(Observation.created_at.desc()).limit(12).all()
-        evidence_items = Evidence.query.order_by(Evidence.created_at.desc()).limit(12).all()
-        comments = Comment.query.order_by(Comment.created_at.desc()).limit(12).all()
-        reports = Report.query.filter_by(status="open").order_by(Report.created_at.desc()).limit(10).all()
-        logs = AuditLog.query.order_by(AuditLog.created_at.desc()).limit(12).all()
+        investigations = Investigation.query.order_by(Investigation.created_at.desc()).all()
+        users = User.query.order_by(User.created_at.desc()).all()
+        observations = Observation.query.order_by(Observation.created_at.desc()).all()
+        evidence_items = Evidence.query.order_by(Evidence.created_at.desc()).all()
+        comments = Comment.query.order_by(Comment.created_at.desc()).all()
+        reports = Report.query.filter_by(status="open").order_by(Report.created_at.desc()).all()
+        logs = AuditLog.query.order_by(AuditLog.created_at.desc()).all()
         return page(ADMIN, 'Command centre — AETHER', stats=stats, investigations=investigations, users=users, observations=observations, evidence_items=evidence_items, comments=comments, reports=reports, logs=logs)
 
     @app.post("/admin/investigation/<int:item_id>/visibility")
