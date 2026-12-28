@@ -205,11 +205,17 @@ class MainActivity : Activity() {
     }
 
     private fun isOnline(): Boolean {
-        val manager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val network = manager.activeNetwork ?: return false
-        val capabilities = manager.getNetworkCapabilities(network) ?: return false
-        return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        return try {
+            val manager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val network = manager.activeNetwork ?: return false
+            val capabilities = manager.getNetworkCapabilities(network) ?: return false
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        } catch (_: SecurityException) {
+            false
+        } catch (_: RuntimeException) {
+            false
+        }
     }
 
     private fun registerNetworkMonitor() {
@@ -217,8 +223,10 @@ class MainActivity : Activity() {
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onLost(network: android.net.Network) {
                 runOnUiThread {
-                    mainFrameFailed = true
-                    showOffline()
+                    if (!isOnline()) {
+                        mainFrameFailed = true
+                        showOffline()
+                    }
                 }
             }
         }
