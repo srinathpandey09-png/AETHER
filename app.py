@@ -208,32 +208,6 @@ def create_app():
             db.session.commit()
         return redirect(request.referrer or url_for("home"))
 
-    @app.get("/icon.svg")
-    def site_icon():
-        return Response(SVG_ICON, mimetype="image/svg+xml")
-
-    @app.post("/language")
-    def set_language():
-        language = request.form.get("language", "en")
-        if language not in LANGUAGES: abort(400)
-        session["language"] = language
-        if current_user.is_authenticated:
-            profile = current_user.profile or ResearcherProfile(user=current_user)
-            profile.preferred_language = language
-            db.session.add(profile); db.session.commit()
-        return redirect(request.referrer or url_for("home"))
-
-    @app.post("/theme")
-    def toggle_theme():
-        profile = current_user.profile if current_user.is_authenticated else None
-        theme = "light" if (profile.theme if profile else session.get("theme", "dark")) == "dark" else "dark"
-        session["theme"] = theme
-        if current_user.is_authenticated:
-            profile = profile or ResearcherProfile(user=current_user)
-            profile.theme = theme
-            db.session.add(profile); db.session.commit()
-        return redirect(request.referrer or url_for("home"))
-
     @app.route("/")
     def home():
         featured = Investigation.query.filter_by(visibility="public").order_by(Investigation.created_at.desc()).limit(3).all()
