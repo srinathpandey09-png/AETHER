@@ -1,1 +1,8 @@
-<layer-list xmlns:android="http://schemas.android.com/apk/res/android"><item android:drawable="@color/aether_night"/><item android:drawable="@drawable/aether_exact_foreground" android:gravity="center" android:width="72dp" android:height="72dp"/></layer-list>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@color/aether_night"/>
+    <item
+        android:drawable="@drawable/ic_aether_foreground"
+        android:gravity="center"
+        android:width="108dp"
+        android:height="108dp"/>
+</layer-list>
