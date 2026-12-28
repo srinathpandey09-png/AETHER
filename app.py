@@ -147,7 +147,7 @@ def create_app():
         counts = {"investigations": Investigation.query.filter_by(visibility="public").count(),
                   "observations": Observation.query.filter_by(visibility="public").count(),
                   "researchers": User.query.filter_by(is_active=True).count()}
-        return render_template_string(HOME, featured=featured, counts=counts)
+        return page(HOME, 'AETHER — The Open Research Commons', featured=featured, counts=counts)
 
     @app.route("/discover")
     def discover():
@@ -159,7 +159,7 @@ def create_app():
         if discipline in DISCIPLINES:
             query = query.filter_by(discipline=discipline)
         items = query.order_by(Investigation.created_at.desc()).limit(100).all()
-        return render_template_string(DISCOVER, items=items, q=q, selected=discipline)
+        return page(DISCOVER, 'Discover — AETHER', items=items, q=q, selected=discipline)
 
     @app.route("/investigation/<int:item_id>")
     def investigation(item_id):
@@ -169,7 +169,7 @@ def create_app():
         observations = Observation.query.filter_by(investigation_id=item.id, visibility="public").order_by(Observation.created_at.desc()).all()
         evidence = Evidence.query.filter_by(investigation_id=item.id).order_by(Evidence.created_at.desc()).all()
         comments = Comment.query.filter_by(investigation_id=item.id).order_by(Comment.created_at.asc()).all()
-        return render_template_string(DETAIL, item=item, observations=observations, evidence=evidence, comments=comments)
+        return page(DETAIL, item=item.title + ' — AETHER', item=item, observations=observations, evidence=evidence, comments=comments)
 
     @app.route("/observe", methods=["GET", "POST"])
     @login_required
@@ -184,7 +184,7 @@ def create_app():
                 db.session.add(obj); db.session.commit()
                 flash("Your observation has been added to the research commons.", "success")
                 return redirect(url_for("discover"))
-        return render_template_string(OBSERVE)
+        return page(OBSERVE, 'Record an observation — AETHER')
 
     @app.route("/investigation/new", methods=["GET", "POST"])
     @login_required
@@ -202,7 +202,7 @@ def create_app():
                 db.session.add(obj); db.session.commit()
                 flash("Investigation opened. Invite others to examine the question.", "success")
                 return redirect(url_for("investigation", item_id=obj.id))
-        return render_template_string(NEW_INVESTIGATION)
+        return page(NEW_INVESTIGATION, 'Open an investigation — AETHER')
 
     @app.route("/investigation/<int:item_id>/evidence", methods=["POST"])
     @login_required
@@ -253,7 +253,7 @@ def create_app():
                 login_user(user)
                 flash("Welcome to AETHER. Your research journey begins here.", "success")
                 return redirect(url_for("discover"))
-        return render_template_string(AUTH, mode="register")
+        return page(AUTH, 'Join AETHER', mode='register')
 
     @app.route("/login", methods=["GET", "POST"])
     def login():
@@ -266,7 +266,7 @@ def create_app():
                 login_user(user, remember=bool(request.form.get("remember")))
                 return redirect(url_for("admin_dashboard") if user.is_admin else url_for("discover"))
             flash("Sign-in failed. Check your details or account status.", "error")
-        return render_template_string(AUTH, mode="login")
+        return page(AUTH, 'Sign in — AETHER', mode='login')
 
     @app.route("/logout", methods=["POST"])
     @login_required
@@ -295,7 +295,7 @@ def create_app():
         users = User.query.order_by(User.created_at.desc()).limit(12).all()
         reports = Report.query.filter_by(status="open").order_by(Report.created_at.desc()).limit(10).all()
         logs = AuditLog.query.order_by(AuditLog.created_at.desc()).limit(12).all()
-        return render_template_string(ADMIN, stats=stats, investigations=investigations, users=users, reports=reports, logs=logs)
+        return page(ADMIN, 'Command centre — AETHER', stats=stats, investigations=investigations, users=users, reports=reports, logs=logs)
 
     @app.post("/admin/investigation/<int:item_id>/visibility")
     @admin_required()
@@ -396,10 +396,10 @@ def create_app():
 
     @app.errorhandler(403)
     def forbidden(_):
-        return render_template_string(ERROR, code=403, message="This area is restricted."), 403
+        return page(ERROR, '403 — AETHER', code=403, message='This area is restricted.'), 403
     @app.errorhandler(404)
     def not_found(_):
-        return render_template_string(ERROR, code=404, message="This page is not in the observable universe."), 404
+        return page(ERROR, '404 — AETHER', code=404, message='This page is not in the observable universe.'), 404
     return app
 
 def bootstrap_superadmin():
