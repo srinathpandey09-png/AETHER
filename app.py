@@ -410,6 +410,81 @@ def create_app():
             return redirect(url_for("settings"))
         return page(SETTINGS, "Settings — AETHER", researcher_profile=profile)
 
+    @app.route("/my-work")
+    @login_required
+    def my_work():
+        investigations = Investigation.query.filter_by(author_id=current_user.id).order_by(Investigation.created_at.desc()).all()
+        observations = Observation.query.filter_by(author_id=current_user.id).order_by(Observation.created_at.desc()).all()
+        return page(MY_WORK, "My research — AETHER", investigations=investigations, observations=observations)
+
+    @app.post("/my-work/investigation/<int:item_id>/delete")
+    @login_required
+    def delete_own_investigation(item_id):
+        item = db.get_or_404(Investigation, item_id)
+        if item.author_id != current_user.id: abort(403)
+        if not current_user.check_password(request.form.get("password", "")):
+            flash("Password verification failed. Your investigation was not deleted.", "error")
+            return redirect(url_for("my_work"))
+        title, target_id = item.title, item.id
+        db.session.delete(item)
+        log_action("own_investigation_deleted", "investigation:" + str(target_id), title)
+        db.session.commit()
+        flash("Your investigation and its linked records have been deleted.", "success")
+        return redirect(url_for("my_work"))
+
+    @app.post("/my-work/observation/<int:observation_id>/delete")
+    @login_required
+    def delete_own_observation(observation_id):
+        obj = db.get_or_404(Observation, observation_id)
+        if obj.author_id != current_user.id: abort(403)
+        if not current_user.check_password(request.form.get("password", "")):
+            flash("Password verification failed. Your observation was not deleted.", "error")
+            return redirect(url_for("my_work"))
+        target_id = obj.id
+        db.session.delete(obj)
+        log_action("own_observation_deleted", "observation:" + str(target_id), obj.title)
+        db.session.commit()
+        flash("Your observation has been deleted.", "success")
+        return redirect(url_for("my_work"))
+
+    @app.post("/account/deactivate")
+    @login_required
+    def deactivate_account():
+        if not current_user.check_password(request.form.get("password", "")):
+            flash("Password verification failed. Your account remains active.", "error")
+            return redirect(url_for("settings") + "#danger-zone")
+        user_id = current_user.id
+        current_user.is_active = False
+        log_action("account_self_deactivated", "user:" + str(user_id), "Account holder temporarily deactivated this account.")
+        db.session.commit()
+        logout_user()
+        session.clear()
+        flash("Your account has been temporarily deactivated. Sign in again with your password whenever you are ready to reactivate it.", "success")
+        return redirect(url_for("login"))
+
+    @app.post("/account/delete")
+    @login_required
+    def delete_own_account():
+        if not current_user.check_password(request.form.get("password", "")) or request.form.get("confirm_email", "").strip().lower() != current_user.email.lower():
+            flash("Verification failed. Enter your current password and exact account email. No data has been deleted.", "error")
+            return redirect(url_for("settings") + "#danger-zone")
+        user = current_user
+        user_id, username = user.id, user.username
+        logout_user()
+        AuditLog.query.filter_by(actor_id=user_id).update({"actor_id": None}, synchronize_session=False)
+        Report.query.filter_by(reporter_id=user_id).delete(synchronize_session=False)
+        Comment.query.filter_by(author_id=user_id).delete(synchronize_session=False)
+        Evidence.query.filter_by(author_id=user_id).delete(synchronize_session=False)
+        Observation.query.filter_by(author_id=user_id).delete(synchronize_session=False)
+        for item in Investigation.query.filter_by(author_id=user_id).all(): db.session.delete(item)
+        db.session.flush()
+        db.session.delete(user)
+        db.session.add(AuditLog(actor_id=None, action="account_permanently_deleted", target="user:" + str(user_id), detail="Account holder deleted account: " + username))
+        db.session.commit()
+        session.clear()
+        flash("Your AETHER account and authored research content have been permanently deleted.", "success")
+        return redirect(url_for("home"))
+
     @app.route("/login", methods=["GET", "POST"])
     @limiter.limit("5 per minute")
     def login():
@@ -418,10 +493,19 @@ def create_app():
         if request.method == "POST":
             identity = request.form.get("identity", "").strip()
             user = User.query.filter(db.or_(User.username == identity, User.email == identity.lower())).first()
-            if user and user.is_active and user.check_password(request.form.get("password", "")):
+            if user and user.check_password(request.form.get("password", "")):
+                if not user.is_active:
+                    last_status = AuditLog.query.filter_by(target="user:" + str(user.id), action="account_status_changed").order_by(AuditLog.created_at.desc()).first()
+                    if last_status and last_status.detail == "suspended":
+                        flash("ACCOUNT ACCESS SUSPENDED — Your AETHER account has been temporarily suspended by an administrator. Sign-in is disabled while this restriction remains active. If you believe this is an error, contact the AETHER administration team and provide your username.", "error")
+                        return page(AUTH, "Account access suspended — AETHER", mode="login")
+                    user.is_active = True
+                    log_action("account_reactivated_by_owner", "user:" + str(user.id), "Owner reactivated a temporarily deactivated account after password verification.")
+                    db.session.commit()
+                    flash("Your account has been reactivated. Welcome back to AETHER.", "success")
                 login_user(user, remember=bool(request.form.get("remember")))
                 return redirect(url_for("admin_dashboard") if user.is_admin else url_for("discover"))
-            flash("Sign-in failed. Check your details or account status.", "error")
+            flash("Sign-in failed. Check your username/email and password.", "error")
         return page(AUTH, 'Sign in — AETHER', mode='login')
 
     @app.route("/logout", methods=["POST"])
