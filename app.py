@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from functools import wraps
 from urllib.parse import urlparse
 
-from flask import Flask, request, redirect, url_for, flash, render_template_string, abort, jsonify
+from flask import Flask, request, redirect, url_for, flash, render_template_string, abort, jsonify, Response, session
 from flask_sqlalchemy import SQLAlchemy
 from flask_login import LoginManager, UserMixin, login_user, logout_user, login_required, current_user
 from flask_wtf.csrf import CSRFProtect
@@ -39,6 +39,26 @@ class User(UserMixin, db.Model):
         self.password_hash = generate_password_hash(value)
     def check_password(self, value):
         return check_password_hash(self.password_hash, value)
+    profile = db.relationship("ResearcherProfile", back_populates="user", uselist=False, cascade="all, delete-orphan")
+
+class ResearcherProfile(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("user.id"), unique=True, nullable=False)
+    display_name = db.Column(db.String(120))
+    account_type = db.Column(db.String(40), default="Other")
+    institution = db.Column(db.String(180))
+    field_of_study = db.Column(db.String(120))
+    country = db.Column(db.String(80))
+    bio = db.Column(db.Text)
+    website = db.Column(db.String(255))
+    orcid = db.Column(db.String(19))
+    preferred_language = db.Column(db.String(5), default="en", nullable=False)
+    theme = db.Column(db.String(10), default="dark", nullable=False)
+    profile_visibility = db.Column(db.String(12), default="public", nullable=False)
+    timezone_name = db.Column(db.String(60), default="UTC", nullable=False)
+    font_scale = db.Column(db.Integer, default=100, nullable=False)
+    reduce_motion = db.Column(db.Boolean, default=False, nullable=False)
+    user = db.relationship("User", back_populates="profile")
 
 class Investigation(db.Model):
     id = db.Column(db.Integer, primary_key=True)
@@ -141,7 +161,14 @@ def create_app():
 
     @app.context_processor
     def inject_globals():
-        return {"year": utcnow().year, "disciplines": DISCIPLINES}
+        profile = current_user.profile if current_user.is_authenticated else None
+        language = profile.preferred_language if profile else session.get("language", "en")
+        theme = profile.theme if profile else session.get("theme", "dark")
+        font_scale = profile.font_scale if profile else 100
+        reduce_motion = profile.reduce_motion if profile else False
+        return {"year": utcnow().year, "disciplines": DISCIPLINES, "languages": LANGUAGES,
+                "site_language": language, "site_theme": theme,
+                "site_font_scale": font_scale, "site_reduce_motion": reduce_motion}
 
     @app.after_request
     def security_headers(response):
@@ -150,6 +177,36 @@ def create_app():
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
         return response
+
+    @app.get("/icon.svg")
+    def site_icon():
+        return Response(SVG_ICON, mimetype="image/svg+xml")
+
+    @app.post("/language")
+    def set_language():
+        language = request.form.get("language", "en")
+        if language not in LANGUAGES:
+            abort(400)
+        session["language"] = language
+        if current_user.is_authenticated:
+            profile = current_user.profile or ResearcherProfile(user=current_user)
+            profile.preferred_language = language
+            db.session.add(profile)
+            db.session.commit()
+        return redirect(request.referrer or url_for("home"))
+
+    @app.post("/theme")
+    def toggle_theme():
+        profile = current_user.profile if current_user.is_authenticated else None
+        current = profile.theme if profile else session.get("theme", "dark")
+        theme = "light" if current == "dark" else "dark"
+        session["theme"] = theme
+        if current_user.is_authenticated:
+            profile = profile or ResearcherProfile(user=current_user)
+            profile.theme = theme
+            db.session.add(profile)
+            db.session.commit()
+        return redirect(request.referrer or url_for("home"))
 
     @app.route("/")
     def home():
@@ -268,11 +325,90 @@ def create_app():
             else:
                 user = User(username=username, email=email, role="researcher")
                 user.set_password(password)
-                db.session.add(user); db.session.commit()
+                profile = ResearcherProfile(user=user,
+                    display_name=request.form.get("display_name", "").strip()[:120] or username,
+                    account_type=request.form.get("account_type", "Student"),
+                    institution=request.form.get("institution", "").strip()[:180] or None,
+                    field_of_study=request.form.get("field_of_study", "").strip()[:120] or None,
+                    country=request.form.get("country", "").strip()[:80] or None,
+                    preferred_language=request.form.get("preferred_language", "en") if request.form.get("preferred_language", "en") in LANGUAGES else "en")
+                db.session.add(user); db.session.add(profile); db.session.commit()
                 login_user(user)
                 flash("Welcome to AETHER. Your research journey begins here.", "success")
                 return redirect(url_for("discover"))
         return page(AUTH, 'Join AETHER', mode='register')
+
+    @app.route("/profile", methods=["GET", "POST"])
+    @login_required
+    def profile():
+        profile = current_user.profile or ResearcherProfile(user=current_user)
+        if request.method == "POST":
+            fields = {
+                "display_name": (120, "display_name"),
+                "institution": (180, "institution"),
+                "field_of_study": (120, "field_of_study"),
+                "country": (80, "country"),
+                "bio": (1200, "bio"),
+                "website": (255, "website"),
+                "orcid": (19, "orcid"),
+            }
+            for field, (limit, attr) in fields.items():
+                value = request.form.get(field, "").strip()
+                if len(value) > limit:
+                    flash("A profile field exceeds its permitted length.", "error")
+                    return redirect(url_for("profile"))
+                setattr(profile, attr, value or None)
+            account_type = request.form.get("account_type", "Other")
+            if account_type not in ("Student", "Researcher", "Educator", "Independent researcher", "Professional", "Institutional member", "Other"):
+                abort(400)
+            profile.account_type = account_type
+            if profile.website and urlparse(profile.website).scheme not in ("http", "https"):
+                flash("Website links must begin with https:// or http://.", "error")
+                return redirect(url_for("profile"))
+            if profile.orcid and not __import__("re").fullmatch(r"\d{4}-\d{4}-\d{4}-\d{3}[\dX]", profile.orcid):
+                flash("Enter a valid ORCID format: 0000-0000-0000-0000.", "error")
+                return redirect(url_for("profile"))
+            db.session.add(profile)
+            log_action("profile_updated", f"user:{current_user.id}")
+            db.session.commit()
+            flash("Researcher profile updated.", "success")
+            return redirect(url_for("profile"))
+        return page(PROFILE_EDIT, "Researcher profile — AETHER", researcher_profile=profile)
+
+    @app.route("/u/<username>")
+    def public_profile(username):
+        user = User.query.filter_by(username=username, is_active=True).first_or_404()
+        profile = user.profile
+        if profile and profile.profile_visibility == "private" and not (current_user.is_authenticated and (current_user.id == user.id or current_user.is_admin)):
+            abort(404)
+        return page(PUBLIC_PROFILE, (profile.display_name if profile and profile.display_name else user.username) + " — AETHER", researcher=user, researcher_profile=profile)
+
+    @app.route("/settings", methods=["GET", "POST"])
+    @login_required
+    def settings():
+        profile = current_user.profile or ResearcherProfile(user=current_user)
+        if request.method == "POST":
+            language = request.form.get("preferred_language", "en")
+            theme = request.form.get("theme", "dark")
+            visibility = request.form.get("profile_visibility", "public")
+            zone = request.form.get("timezone_name", "UTC").strip()
+            try:
+                font_scale = int(request.form.get("font_scale", "100"))
+            except ValueError:
+                font_scale = 100
+            if language not in LANGUAGES or theme not in ("dark", "light") or visibility not in ("public", "private") or not 80 <= font_scale <= 125 or len(zone) > 60:
+                abort(400)
+            profile.preferred_language, profile.theme = language, theme
+            profile.profile_visibility, profile.timezone_name = visibility, zone or "UTC"
+            profile.font_scale = font_scale
+            profile.reduce_motion = request.form.get("reduce_motion") == "on"
+            session["language"], session["theme"] = language, theme
+            db.session.add(profile)
+            log_action("preferences_updated", f"user:{current_user.id}")
+            db.session.commit()
+            flash("Preferences saved.", "success")
+            return redirect(url_for("settings"))
+        return page(SETTINGS, "Settings — AETHER", researcher_profile=profile)
 
     @app.route("/login", methods=["GET", "POST"])
     @limiter.limit("5 per minute")
@@ -466,6 +602,8 @@ def bootstrap_superadmin():
 DISCIPLINES = ["Arts & Humanities", "Biology", "Chemistry", "Computer Science", "Earth & Environment",
                "Economics", "Engineering", "Mathematics", "Medicine & Health", "Physics",
                "Psychology", "Social Sciences", "Interdisciplinary"]
+LANGUAGES = {"en": "English", "hi": "हिन्दी", "es": "Español", "fr": "Français", "ar": "العربية"}
+SVG_ICON = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#7ce9ed"/><stop offset="1" stop-color="#a995ff"/></linearGradient></defs><rect width="64" height="64" rx="18" fill="#091321"/><circle cx="32" cy="32" r="21" fill="none" stroke="url(#g)" stroke-width="1.7" opacity=".75"/><ellipse cx="32" cy="32" rx="27" ry="10" fill="none" stroke="#7ce9ed" stroke-width="1.3" transform="rotate(-34 32 32)"/><path d="M32 12l5.1 14.9L52 32l-14.9 5.1L32 52l-5.1-14.9L12 32l14.9-5.1z" fill="url(#g)"/><circle cx="51" cy="14" r="3" fill="#f4d69b"/></svg>"""
 
 CSS = """
 @import url('https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&family=Space+Grotesk:wght@400;500;600;700&display=swap');
