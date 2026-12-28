@@ -10,6 +10,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Bundle
 import android.view.Gravity
@@ -27,6 +28,7 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 
@@ -41,11 +43,14 @@ class MainActivity : Activity() {
 
     private lateinit var web: WebView
     private lateinit var progress: ProgressBar
-    private lateinit var offlinePanel: LinearLayout
+    private lateinit var offlinePanel: ScrollView
     private lateinit var offlinePrompt: TextView
     private var fileChooser: ValueCallback<Array<Uri>>? = null
     private val filePickerRequest = 4101
     private var promptIndex = 0
+    private var mainFrameFailed = false
+    private var pendingUrl = "https://$siteHost/"
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private val researchPrompts = listOf(
         "A shadow changes length during the day. What variables could explain the pattern?",
         "Two plants receive different amounts of light. What would you measure before drawing a conclusion?",
@@ -98,8 +103,10 @@ class MainActivity : Activity() {
             if (web.restoreState(savedInstanceState) == null) web.loadUrl("https://$siteHost/")
         } else {
             val path = intent.getStringExtra("open_path")
-            web.loadUrl(if (path.isNullOrBlank()) "https://$siteHost/" else internalUrl(path))
+            pendingUrl = if (path.isNullOrBlank()) "https://$siteHost/" else internalUrl(path)
+            if (isOnline()) web.loadUrl(pendingUrl) else showOffline()
         }
+        registerNetworkMonitor()
     }
 
     private fun editorialLine(message: String, top: Boolean): View {
@@ -158,16 +165,20 @@ class MainActivity : Activity() {
                 }
             }
             override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                mainFrameFailed = false
                 progress.visibility = View.VISIBLE
                 progress.progress = 8
                 offlinePanel.visibility = View.GONE
             }
             override fun onPageFinished(view: WebView, url: String) {
                 progress.visibility = View.GONE
-                offlinePanel.visibility = View.GONE
+                if (!mainFrameFailed) offlinePanel.visibility = View.GONE
             }
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
-                if (request.isForMainFrame) showOffline()
+                if (request.isForMainFrame) {
+                    mainFrameFailed = true
+                    showOffline()
+                }
             }
         }
         web.webChromeClient = object : WebChromeClient() {
@@ -201,12 +212,37 @@ class MainActivity : Activity() {
             capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }
 
+    private fun registerNetworkMonitor() {
+        val manager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onLost(network: android.net.Network) {
+                runOnUiThread {
+                    mainFrameFailed = true
+                    showOffline()
+                }
+            }
+        }
+        networkCallback = callback
+        try {
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            manager.registerNetworkCallback(request, callback)
+        } catch (_: Exception) { }
+    }
+
     private fun showOffline() {
         progress.visibility = View.GONE
         offlinePanel.visibility = View.VISIBLE
+        offlinePanel.bringToFront()
     }
 
-    private fun createOfflinePanel(): LinearLayout {
+    private fun createOfflinePanel(): ScrollView {
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            setBackgroundColor(night)
+        }
         val outer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -246,8 +282,9 @@ class MainActivity : Activity() {
 
         val retry = actionButton("TRY AGAIN  ↗", accent, night) {
             if (isOnline()) {
+                mainFrameFailed = false
                 offlinePanel.visibility = View.GONE
-                web.reload()
+                web.loadUrl(pendingUrl)
             } else {
                 Toast.makeText(this, "Still offline. Check Wi-Fi or mobile data.", Toast.LENGTH_SHORT).show()
             }
@@ -291,7 +328,8 @@ class MainActivity : Activity() {
             setTextColor(softText)
             setPadding(0, dp(14), 0, 0)
         })
-        return outer
+        scroll.addView(outer, ScrollView.LayoutParams(-1, -2))
+        return scroll
     }
 
     private fun actionButton(label: String, fill: Int, textColor: Int, action: () -> Unit): TextView {
@@ -423,6 +461,10 @@ class MainActivity : Activity() {
             web.stopLoading()
             web.destroy()
         }
+        try {
+            val manager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            networkCallback?.let { manager.unregisterNetworkCallback(it) }
+        } catch (_: Exception) { }
         super.onDestroy()
     }
 }
