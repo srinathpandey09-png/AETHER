@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 from flask import Flask, request, redirect, url_for, flash, render_template_string, abort, jsonify, Response, session
 from flask_sqlalchemy import SQLAlchemy
 from flask_login import LoginManager, UserMixin, login_user, logout_user, login_required, current_user
-from flask_wtf.csrf import CSRFProtect
+from flask_wtf.csrf import CSRFProtect, CSRFError
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -188,6 +188,10 @@ def create_app():
     @app.get("/icon.svg")
     def site_icon():
         return Response(SVG_ICON, mimetype="image/svg+xml")
+
+    @app.get("/favicon.ico")
+    def legacy_favicon():
+        return Response(SVG_ICON, mimetype="image/svg+xml", headers={"Cache-Control": "public, max-age=3600"})
 
     @app.post("/language")
     def set_language():
@@ -723,7 +727,7 @@ def create_app():
 
     @app.get("/manifest.webmanifest")
     def web_manifest():
-        return jsonify({"name":"AETHER — The Open Research Commons","short_name":"AETHER","start_url":"/","display":"standalone","background_color":"#070b14","theme_color":"#070b14","icons":[{"src":"/icon.svg","sizes":"any","type":"image/svg+xml","purpose":"any maskable"}]})
+        return jsonify({"name":"AETHER — The Open Research Commons","short_name":"AETHER","description":"An open research commons for questions, evidence and discovery.","start_url":"/","scope":"/","display":"standalone","background_color":"#070b14","theme_color":"#070b14","icons":[{"src":"/static/aether-icon.svg","sizes":"any","type":"image/svg+xml","purpose":"any"}]})
 
     @app.route("/health")
     def health():
@@ -735,6 +739,11 @@ def create_app():
     @app.errorhandler(404)
     def not_found(_):
         return page(ERROR, '404 — AETHER', code=404, message='This page is not in the observable universe.'), 404
+
+    @app.errorhandler(CSRFError)
+    def csrf_error(_):
+        return page(ERROR, 'Security check — AETHER', code=400,
+                    message='This form could not be verified. Refresh the page and submit it again. No account or research data was changed.'), 400
     return app
 
 def bootstrap_superadmin():
