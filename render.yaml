@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: aether-research
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app
+    healthCheckPath: /health
+    envVars:
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: ADMIN_USERNAME
+        value: admin_1509
+      - key: ADMIN_EMAIL
+        value: srinathpandey09@gmail.com
+      - key: ADMIN_PASSWORD
+        sync: false
