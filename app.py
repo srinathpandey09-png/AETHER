@@ -507,8 +507,8 @@ def create_app():
         if not current_user.check_password(request.form.get("password", "")) or request.form.get("confirm_email", "").strip().lower() != current_user.email.lower():
             flash("Verification failed. Enter your current password and exact account email. No data has been deleted.", "error")
             return redirect(url_for("settings") + "#danger-zone")
-        user = current_user
-        user_id, username = user.id, user.username
+        user_id, username = current_user.id, current_user.username
+        user = db.session.get(User, user_id)
         logout_user()
         AuditLog.query.filter_by(actor_id=user_id).update({"actor_id": None}, synchronize_session=False)
         Report.query.filter_by(reporter_id=user_id).delete(synchronize_session=False)
