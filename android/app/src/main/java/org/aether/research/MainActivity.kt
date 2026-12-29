@@ -13,6 +13,8 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.Window
@@ -44,6 +46,8 @@ class MainActivity : Activity() {
     private lateinit var web: WebView
     private lateinit var progress: ProgressBar
     private lateinit var offlinePanel: ScrollView
+    private lateinit var arrivalPanel: LinearLayout
+    private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var offlinePrompt: TextView
     private var fileChooser: ValueCallback<Array<Uri>>? = null
     private val filePickerRequest = 4101
@@ -95,6 +99,8 @@ class MainActivity : Activity() {
         content.addView(web, FrameLayout.LayoutParams(-1, -1))
         offlinePanel = createOfflinePanel().apply { visibility = View.GONE }
         content.addView(offlinePanel, FrameLayout.LayoutParams(-1, -1))
+        arrivalPanel = createArrivalPanel()
+        content.addView(arrivalPanel, FrameLayout.LayoutParams(-1, -1))
         root.addView(editorialLine("Look closer. Think deeper. Keep wondering.", false),
             LinearLayout.LayoutParams(-1, dp(36)))
 
@@ -104,7 +110,13 @@ class MainActivity : Activity() {
         } else {
             val path = intent.getStringExtra("open_path")
             pendingUrl = if (path.isNullOrBlank()) "https://$siteHost/" else internalUrl(path)
-            if (isOnline()) web.loadUrl(pendingUrl) else showOffline()
+            if (isOnline()) {
+                arrivalPanel.visibility = View.VISIBLE
+                web.loadUrl(pendingUrl)
+            } else {
+                arrivalPanel.visibility = View.GONE
+                showOffline()
+            }
         }
         registerNetworkMonitor()
     }
@@ -169,15 +181,37 @@ class MainActivity : Activity() {
                 progress.visibility = View.VISIBLE
                 progress.progress = 8
                 offlinePanel.visibility = View.GONE
+                if (!mainFrameFailed) arrivalPanel.visibility = View.VISIBLE
             }
             override fun onPageFinished(view: WebView, url: String) {
                 progress.visibility = View.GONE
-                if (!mainFrameFailed) offlinePanel.visibility = View.GONE
+                if (mainFrameFailed) return
+                offlinePanel.visibility = View.GONE
+                view.evaluateJavascript("""(function(){var t=((document.title||'')+' '+(document.body?document.body.innerText:'')).toLowerCase();return /waking up|spinning up|service is starting|starting your service|getting your service ready|deploying your service|application failed to respond/.test(t);})()""") { result ->
+                    if (result == "true") {
+                        arrivalPanel.visibility = View.VISIBLE
+                        mainHandler.postDelayed({
+                            if (!isFinishing && !isDestroyed && arrivalPanel.visibility == View.VISIBLE && isOnline()) view.reload()
+                        }, 5000L)
+                    } else {
+                        arrivalPanel.visibility = View.GONE
+                    }
+                }
             }
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
                 if (request.isForMainFrame) {
                     mainFrameFailed = true
+                    arrivalPanel.visibility = View.GONE
                     showOffline()
+                }
+            }
+            override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: android.webkit.WebResourceResponse) {
+                if (request.isForMainFrame && errorResponse.statusCode >= 500) {
+                    arrivalPanel.visibility = View.VISIBLE
+                    progress.visibility = View.GONE
+                    mainHandler.postDelayed({
+                        if (!isFinishing && !isDestroyed && arrivalPanel.visibility == View.VISIBLE && isOnline()) view.reload()
+                    }, 5000L)
                 }
             }
         }
@@ -241,8 +275,70 @@ class MainActivity : Activity() {
 
     private fun showOffline() {
         progress.visibility = View.GONE
+        arrivalPanel.visibility = View.GONE
         offlinePanel.visibility = View.VISIBLE
         offlinePanel.bringToFront()
+    }
+
+    private fun createArrivalPanel(): LinearLayout {
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(30), dp(28), dp(30), dp(28))
+            setBackgroundColor(night)
+        }
+        page.addView(TextView(this).apply {
+            text = "A"
+            gravity = Gravity.CENTER
+            textSize = 76f
+            letterSpacing = -0.08f
+            typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
+            setTextColor(accent)
+            includeFontPadding = false
+        }, LinearLayout.LayoutParams(-1, dp(100)))
+        page.addView(TextView(this).apply {
+            text = "A E T H E R"
+            gravity = Gravity.CENTER
+            textSize = 12f
+            letterSpacing = 0.34f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(Color.WHITE)
+            setPadding(0, dp(8), 0, dp(8))
+        })
+        page.addView(View(this).apply {
+            background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(Color.TRANSPARENT, accent, violet, Color.TRANSPARENT))
+        }, LinearLayout.LayoutParams(dp(126), dp(1)).apply {
+            gravity = Gravity.CENTER
+            topMargin = dp(14)
+            bottomMargin = dp(22)
+        })
+        page.addView(TextView(this).apply {
+            text = "A quieter moment before discovery."
+            gravity = Gravity.CENTER
+            textSize = 22f
+            setTextColor(Color.WHITE)
+            typeface = Typeface.create("serif", Typeface.NORMAL)
+            setPadding(0, 0, 0, dp(10))
+        })
+        page.addView(TextView(this).apply {
+            text = "Preparing your space for discovery…"
+            gravity = Gravity.CENTER
+            textSize = 13f
+            setTextColor(softText)
+            setPadding(dp(8), 0, dp(8), dp(24))
+        })
+        page.addView(ProgressBar(this).apply {
+            indeterminateTintList = android.content.res.ColorStateList.valueOf(accent)
+        }, LinearLayout.LayoutParams(dp(30), dp(30)).apply { gravity = Gravity.CENTER })
+        page.addView(TextView(this).apply {
+            text = "THOUGHT TAKES TIME. SO DOES THE UNIVERSE."
+            gravity = Gravity.CENTER
+            textSize = 8.5f
+            letterSpacing = 0.13f
+            setTextColor(Color.rgb(104, 128, 150))
+            setPadding(0, dp(30), 0, 0)
+        })
+        return page
     }
 
     private fun createOfflinePanel(): ScrollView {
@@ -455,6 +551,7 @@ class MainActivity : Activity() {
     override fun onBackPressed() {
         if (::web.isInitialized && offlinePanel.visibility == View.VISIBLE) {
             offlinePanel.visibility = View.GONE
+            arrivalPanel.visibility = View.VISIBLE
             web.reload()
         } else if (::web.isInitialized && web.canGoBack()) {
             web.goBack()
@@ -465,6 +562,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         fileChooser?.onReceiveValue(null)
+        mainHandler.removeCallbacksAndMessages(null)
         if (::web.isInitialized) {
             web.stopLoading()
             web.destroy()
